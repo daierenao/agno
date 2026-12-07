@@ -1,4 +1,5 @@
 import json
+from datetime import date, datetime
 from os import getenv
 from typing import Any, Dict, List, Optional
 
@@ -42,33 +43,127 @@ class TodoistTools(Toolkit):
 
         super().__init__(name="todoist", tools=tools, **kwargs)
 
+    @staticmethod
+    def _flatten_pages(pages: Any) -> List[Any]:
+        """Flatten the paginated results returned by the Todoist client.
+
+        `todoist-api-python` >= 3 returns an ``Iterator[list[T]]`` (one list per page),
+        while older versions (and hand-written mocks) may return a flat list of items.
+        ``None`` and empty iterators are treated as "no items".
+
+        Args:
+            pages: Paginated (or flat) result of a `TodoistAPI` list endpoint.
+
+        Returns:
+            List[Any]: A flat list of the items from every page.
+        """
+        if pages is None:
+            return []
+
+        items: List[Any] = []
+        for page in pages:
+            if isinstance(page, list):
+                items.extend(page)
+            else:
+                # Already flat (todoist-api-python < 3, or a plain item).
+                items.append(page)
+        return items
+
     def _task_to_dict(self, task: Any) -> Dict[str, Any]:
-        """Convert a Todoist task to a dictionary with proper typing."""
+        """Convert a Todoist task to a dictionary with proper typing.
+
+        Attribute names differ between major versions of `todoist-api-python`
+        (e.g. ``child_order`` -> ``order``, ``added_at`` -> ``created_at``), so lookups
+        fall back gracefully instead of raising ``AttributeError``.
+        """
         task_dict: Dict[str, Any] = {
-            "id": task.id,
-            "content": task.content,
-            "description": task.description,
-            "project_id": task.project_id,
-            "section_id": task.section_id,
-            "parent_id": task.parent_id,
-            "order": task.order,
-            "priority": task.priority,
-            "url": task.url,
-            "creator_id": task.creator_id,
-            "created_at": task.created_at,
-            "labels": task.labels,
+            "id": getattr(task, "id", None),
+            "content": getattr(task, "content", None),
+            "description": getattr(task, "description", None),
+            "project_id": getattr(task, "project_id", None),
+            "section_id": getattr(task, "section_id", None),
+            "parent_id": getattr(task, "parent_id", None),
+            "order": getattr(task, "order", getattr(task, "child_order", None)),
+            "priority": getattr(task, "priority", None),
+            "url": getattr(task, "url", None),
+            "creator_id": getattr(task, "creator_id", getattr(task, "added_by_uid", None)),
+            "created_at": getattr(task, "created_at", getattr(task, "added_at", None)),
+            "labels": getattr(task, "labels", None) or [],
         }
-        if hasattr(task, "comment_count"):
-            task_dict["comment_count"] = task.comment_count
-        if task.due:
+        comment_count = getattr(task, "comment_count", None)
+        if comment_count is not None:
+            task_dict["comment_count"] = comment_count
+
+        due = getattr(task, "due", None)
+        if due:
             task_dict["due"] = {
-                "date": task.due.date,
-                "string": task.due.string,
-                "lang": task.due.lang,
-                "is_recurring": task.due.is_recurring,
-                "timezone": task.due.timezone,
+                "date": getattr(due, "date", None),
+                "string": getattr(due, "string", None),
+                "lang": getattr(due, "lang", None),
+                "is_recurring": getattr(due, "is_recurring", None),
+                "timezone": getattr(due, "timezone", None),
             }
         return task_dict
+
+    @staticmethod
+    def _project_to_dict(project: Any) -> Dict[str, Any]:
+        """Convert a Todoist project to a plain dictionary.
+
+        Real `todoist-api-python` projects are dataclasses exposing ``to_dict()``; mocks
+        may only carry a ``__dict__``. Anything else is reduced to id/name.
+        """
+        to_dict = getattr(project, "to_dict", None)
+        if callable(to_dict):
+            try:
+                data = to_dict()
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                return data
+
+        project_dict = getattr(project, "__dict__", None)
+        if isinstance(project_dict, dict):
+            return dict(project_dict)
+
+        return {"id": getattr(project, "id", None), "name": getattr(project, "name", None)}
+
+    @staticmethod
+    def _parse_due_date(value: Any) -> date:
+        """Normalise a due date to a ``datetime.date`` for `todoist-api-python` >= 3.
+
+        Args:
+            value: A ``YYYY-MM-DD`` string or an already parsed ``date``.
+
+        Returns:
+            date: The parsed due date.
+        """
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            return date.fromisoformat(value.strip())
+        raise ValueError(f"Invalid due_date: {value!r}. Expected a 'YYYY-MM-DD' string or a date.")
+
+    @staticmethod
+    def _parse_due_datetime(value: Any) -> datetime:
+        """Normalise a due datetime to a ``datetime.datetime`` for `todoist-api-python` >= 3.
+
+        Args:
+            value: An ISO 8601 / RFC 3339 string (a trailing ``Z`` is accepted) or an
+                already parsed ``datetime``.
+
+        Returns:
+            datetime: The parsed due datetime.
+        """
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            text = value.strip()
+            if text.endswith(("Z", "z")):
+                text = f"{text[:-1]}+00:00"
+            return datetime.fromisoformat(text)
+        raise ValueError(f"Invalid due_datetime: {value!r}. Expected an ISO 8601 string or a datetime.")
 
     def create_task(
         self,
@@ -159,9 +254,11 @@ class TodoistTools(Toolkit):
             if due_string is not None:
                 updates["due_string"] = due_string
             if due_date is not None:
-                updates["due_date"] = due_date
+                # todoist-api-python >= 3 expects a date object, not a string.
+                updates["due_date"] = self._parse_due_date(due_date)
             if due_datetime is not None:
-                updates["due_datetime"] = due_datetime
+                # todoist-api-python >= 3 expects a datetime object, not a string.
+                updates["due_datetime"] = self._parse_due_datetime(due_datetime)
             if due_lang is not None:
                 updates["due_lang"] = due_lang
             if assignee_id is not None:
@@ -169,7 +266,9 @@ class TodoistTools(Toolkit):
             if section_id is not None:
                 updates["section_id"] = section_id
 
-            success = self.api.update_task(task_id=task_id, **updates)
+            # todoist-api-python >= 3 returns the updated Task (older versions return a bool).
+            result = self.api.update_task(task_id=task_id, **updates)
+            success = result if isinstance(result, bool) else result is not None
             return json.dumps({"success": success})
         except Exception as e:
             error_msg = str(e)
@@ -197,13 +296,8 @@ class TodoistTools(Toolkit):
     def get_active_tasks(self) -> str:
         """Get all active (not completed) tasks."""
         try:
-            tasks_response = self.api.get_tasks()
-            tasks = list(tasks_response)[0]
-            tasks_list = []
-            for task in tasks:
-                task_dict = self._task_to_dict(task)
-                tasks_list.append(task_dict)
-            return json.dumps(tasks_list, default=str)
+            tasks = self._flatten_pages(self.api.get_tasks())
+            return json.dumps([self._task_to_dict(task) for task in tasks], default=str)
         except Exception as e:
             logger.exception("Failed to get active tasks")
             return json.dumps({"error": str(e)})
@@ -211,8 +305,8 @@ class TodoistTools(Toolkit):
     def get_projects(self) -> str:
         """Get all projects."""
         try:
-            projects = self.api.get_projects()
-            return json.dumps([project.__dict__ for project in projects])
+            projects = self._flatten_pages(self.api.get_projects())
+            return json.dumps([self._project_to_dict(project) for project in projects], default=str)
         except Exception as e:
             logger.exception("Failed to get projects")
             return json.dumps({"error": str(e)})
